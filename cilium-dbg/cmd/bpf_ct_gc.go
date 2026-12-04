@@ -5,9 +5,10 @@ package cmd
 
 import (
 	"context"
+	"errors"
 	"fmt"
-	"os"
 
+	"github.com/cilium/cilium/api/v1/models"
 	"github.com/cilium/cilium/pkg/common"
 	"github.com/cilium/cilium/pkg/maps/ctmap"
 	"github.com/cilium/cilium/pkg/maps/timestamp"
@@ -24,19 +25,34 @@ var bpfCtGcCmd = cobra.Command{
 	},
 }
 
+var (
+	clockSourceMode string
+)
+
 func init() {
+	bpfCtGcCmd.Flags().StringVar(&clockSourceMode, "clocksource-mode", "", "Clock source mode of the datapath (ktime or jiffies). If unset, it is got from the agent.")
 	BPFCtCmd.AddCommand(&bpfCtGcCmd)
 }
 
 func gcCt() {
 
-	clockSource, err := timestamp.GetClockSourceFromAgent(client.Daemon)
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "Failed to get clock source from agent: %s. Falling back to runtime config.\n", err)
-		clockSource, err = timestamp.GetClockSourceFromRuntimeConfig()
-		if err != nil {
-			Fatalf("Unable to determine clock source: %s", err)
+	// Don't fall back to the runtime config when the agent is unavailable.
+	clockSource, err := func() (*models.ClockSource, error) {
+		switch clockSourceMode {
+		case "":
+			cs, err := timestamp.GetClockSourceFromAgent(client.Daemon)
+			if err != nil {
+				return nil, fmt.Errorf("unable to get clock source from agent: %w\nIf the agent is unavailable, specify it explicitly with --clocksource-mode", err)
+			}
+			return cs, nil
+		case models.ClockSourceModeJiffies, models.ClockSourceModeKtime:
+			return &models.ClockSource{Mode: clockSourceMode}, nil
+		default:
+			return nil, fmt.Errorf("invalid clock source mode")
 		}
+	}()
+	if err != nil {
+		Fatalf("unable to get clock source: %s", err)
 	}
 
 	ipv4, ipv6 := getIpEnableStatuses()
@@ -46,25 +62,30 @@ func gcCt() {
 	observable4.Observe(context.Background(), ctmap.NatMapNext4, func(error) {})
 	observable6.Observe(context.Background(), ctmap.NatMapNext6, func(error) {})
 
+	var errs []error
 	for _, m := range ctmap.GlobalMaps(ipv4, ipv6) {
 		path, err := ctmap.OpenCTMap(m)
 		if err != nil {
-			if os.IsNotExist(err) {
-				fmt.Fprintf(os.Stderr, "Unable to open %s: %s. Skipping.\n", path, err)
-				continue
-			}
-			Fatalf("Unable to open %s: %s", path, err)
+			errs = append(errs, fmt.Errorf("unable to open %s: %w", path, err))
+			continue
 		}
 		defer m.Close()
 
 		filter := ctmap.GCFilter{
 			RemoveExpired: true,
 		}
-		if _, err := ctmap.GCWithClockSource(m, filter, clockSource, next4, next6); err != nil {
-			Fatalf("GC failed on %s: %s", m.Name(), err)
+		deleted, err := ctmap.GCWithClockSource(m, filter, clockSource, next4, next6)
+		if err != nil {
+			errs = append(errs, fmt.Errorf("GC on %s didn't complete: %w", m.Name(), err))
+		} else {
+			fmt.Printf("%s: deleted %d entries\n", m.Name(), deleted)
 		}
 	}
 	complete4(nil)
 	complete6(nil)
+
+	if err := errors.Join(errs...); err != nil {
+		Fatalf("GC failed:\n%s", err)
+	}
 
 }
