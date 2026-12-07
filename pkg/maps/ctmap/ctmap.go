@@ -612,6 +612,18 @@ func (m *Map) GC(filter GCFilter, next4, next6 func(GCEvent)) (int, error) {
 	return m.doGC(filter, next4, next6)
 }
 
+// GCWithClockSource runs GC with given clock source.
+func (m *Map) GCWithClockSource(filter GCFilter, cs *models.ClockSource, next4, next6 func(GCEvent)) (int, error) {
+	if filter.RemoveExpired {
+		t, err := timestamp.GetCTCurTime(cs)
+		if err != nil {
+			return 0, err
+		}
+		filter.Time = uint32(t)
+	}
+	return m.doGC(filter, next4, next6)
+}
+
 // PurgeOrphanNATEntries removes orphan SNAT entries. We call an SNAT entry
 // orphan if it does not have a corresponding CT entry.
 //
